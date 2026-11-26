@@ -1,0 +1,7 @@
+# Git kuzatuvi shart bo'lmagan fayllar
+__pycache__/
+*.pyc
+*.pyo
+.env
+.env.local
+*.log
