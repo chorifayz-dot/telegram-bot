@@ -1,19 +1,26 @@
 """
-Telegram Guruh Moderator Boti
-==============================
+Telegram Guruh Moderator va Yordamchi Boti (Fayz bot)
+======================================================
 Vazifalar:
-  - Oddiy a'zolar tashlaydigan linklar (http/https, t.me/, @username, yashirin
-    text_link havolalar va inline URL/web_app tugmalar) ni o'chiradi
-  - Faqat aniq qimor/scam so'zlari bo'lgan xabarlarni o'chiradi (mijozlarning
-    migratsiya/ish/kredit/jarima haqidagi savollariga tegmaydi)
-  - Boshqa kanal/guruhdan forward qilingan xabarlarni va begona kanal nomidan
-    yuborilgan postlarni o'chiradi
-  - "Falonchi 70 odam qo'shdi" va chiqib ketish xizmat xabarlarini o'chiradi
-  - Admin, creator, anonim admin va guruhga bog'langan o'z kanalingiz
-    xabarlariga TEGMAYDI (Telegram API xatolik bersa ham ehtiyotdan o'chirmaydi)
-  - Hech qanday video, rasm, reklama yoki link YUBORMAYDI
-
-Render (Free Web Service + UptimeRobot) va Railway bilan to'liq mos.
+  1. Shaxsiy chatda (/start):
+     - Migratsiya xizmatlari (Zapret, Deport, Reestr, Jarima) haqida ma'lumot,
+       xavfsizlik eslatmasi, telefon raqamlar va Admin/Kanal tugmalarini beradi.
+  2. Guruhda moderatsiya:
+     - Oddiy a'zolar tashlaydigan begona linklar (http/https, t.me/, @username,
+       yashirin text_link va inline URL/web_app tugmalar) ni o'chiradi
+       (o'z kanalingiz @zapret_reestr_ochish va admin @fayzullayev_ch bundan mustasno).
+     - Boshqa kanal/guruhdan forward qilingan xabarlarni va begona kanal nomidan
+       yuborilgan postlarni o'chiradi.
+     - Aniq qimor/scam va so'kinish/haqorat so'zlarini o'chiradi (oddiy mijoz
+       savollariga tegmaydi).
+     - "Falonchi 70 odam qo'shdi" va chiqib ketish xizmat xabarlarini o'chiradi.
+     - Bitta odam 1 soat ichida 3 marta qoida buzsa — 24 soatga yozishdan
+       cheklaydi (mute).
+     - Admin, creator, anonim admin va guruhga bog'langan o'z kanalingiz
+       xabarlariga TEGMAYDI (API xatosida ham ehtiyotdan o'chirmaydi).
+  3. Guruhda kuniga 1-2 marta (har 12 soatda, faqat guruhda faollik bo'lsa):
+     - Xavfsizlik eslatmasi, admin kontaktlari va @zapret_reestr_ochish kanal
+       linkini yuboradi (guruh to'lib ketmasligi uchun eski e'lonni o'chiradi).
 """
 
 import asyncio
@@ -21,10 +28,19 @@ import logging
 import os
 import re
 import time
+from collections import defaultdict
+from datetime import timedelta
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
-from aiogram.types import Message
+from aiogram.enums import ParseMode
+from aiogram.filters import CommandStart
+from aiogram.types import (
+    ChatPermissions,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 # ── Logging ──────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -48,16 +64,61 @@ def get_port() -> int:
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 PORT = get_port()
 
+# ── O'z kanalingiz va admin kontaktlari (oq ro'yxat + e'lonlar) ───────────────
+ALLOWED_HANDLES = {
+    "zapret_reestr_ochish",
+    "fayzullayev_ch",
+}
+
+PROMO_INTERVAL_SECONDS = 12 * 3600  # Kuniga 2 marta (har 12 soatda)
+PROMO_CHECK_SECONDS = 600           # Har 10 daqiqada tekshiradi
+
+PROMO_TEXT = (
+    "⚠️ <b>Хавфсизлик:</b> Паспорт расми, карта рақами ёки шахсий "
+    "маълумотларингизни умумий гуруҳга ташламанг!\n\n"
+    "👤 <b>Админ:</b> @fayzullayev_ch\n"
+    "🇷🇺 <b>Россия рақам</b> (Telegram, WhatsApp, IMO): <code>+79055383900</code>\n"
+    "🇺🇿 <b>Ўзбекистон рақам:</b> <code>+998902255539</code>\n"
+    "📢 <b>Расмий канал:</b> @zapret_reestr_ochish"
+)
+
+START_TEXT = (
+    "👋 <b>Ассалому алайкум!</b>\n\n"
+    "Миграция масалалари бўйича пуллик хизмат кўрсатамиз:\n"
+    "• <b>Запрет</b> текшириш ва ечиш\n"
+    "• <b>Депорт</b> ва чегара масалалари\n"
+    "• <b>Реестр</b> (қора рўйхат)дан чиқариш\n"
+    "• <b>Жарималар</b> ва ҳужжат муаммолари\n\n"
+    "⚠️ <b>Хавфсизлик:</b> Паспорт расми, карта рақами ёки шахсий "
+    "маълумотларингизни умумий гуруҳга ташламанг — тўғридан-тўғри админга ёзинг!\n\n"
+    "👤 <b>Админ:</b> @fayzullayev_ch\n"
+    "🇷🇺 <b>Россия рақам</b> (Telegram, WhatsApp, IMO): <code>+79055383900</code>\n"
+    "🇺🇿 <b>Ўзбекистон рақам:</b> <code>+998902255539</code>\n"
+    "📢 <b>Расмий канал:</b> @zapret_reestr_ochish"
+)
+
+CONTACT_KEYBOARD = InlineKeyboardMarkup(
+    inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text="💬 Админга ёзиш",
+                url="https://t.me/fayzullayev_ch",
+            ),
+            InlineKeyboardButton(
+                text="📢 Расмий канал",
+                url="https://t.me/zapret_reestr_ochish",
+            ),
+        ]
+    ]
+)
+
 # ── Filtr shablonlari ─────────────────────────────────────────────────────────
-# Har qanday http/https link, t.me/ havola, @username (4+ belgi)
 LINK_PATTERN = re.compile(
     r"(https?://\S+|t\.me/\S+|telegram\.me/\S+|@[A-Za-z0-9_]{4,})",
     re.IGNORECASE,
 )
 
-# Faqat aniq qimor/firibgarlik so'zlari (so'z chegarasi bilan tekshiriladi).
-# Mijozlarning "kredit", "foiz", "jarima", "pul ishlash" kabi oddiy migratsiya
-# savollarini o'chirib yubormaslik uchun ehtiyotkor ro'yxat.
+# Faqat aniq qimor/firibgarlik so'zlari
 SPAM_WORDS = [
     "kazino",
     "stavka",
@@ -74,27 +135,63 @@ SPAM_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# So'kinish / haqorat so'zlari (so'z chegarasi bilan — oddiy so'zlarga tegmaydi)
+PROFANITY_WORDS = [
+    # O'zbekcha
+    "jalab", "jalap", "qotoq", "qotaq", "sikay", "sikey", "sikish",
+    "am", "koting", "kot", "haromi", "xaromi", "onangni", "oxching",
+    "blat", "blyat", "suka", "nahuy", "naxuy", "dalbayob", "dolboeb",
+    # Ruscha
+    "бля", "блять", "блядь", "сука", "нахуй", "похуй", "пиздец",
+    "пизда", "хуй", "хуйня", "ебать", "ебал", "долбоеб", "долбоёб",
+    "пидор", "пидорас", "гандон", "мудак", "уебок",
+]
+PROFANITY_PATTERN = re.compile(
+    r"(?<!\w)(?:" + "|".join(re.escape(w) for w in PROFANITY_WORDS) + r")(?!\w)",
+    re.IGNORECASE,
+)
+
+# 3 marta qoida buzsa 24 soatga mute
+STRIKE_LIMIT = 3
+STRIKE_WINDOW_SECONDS = 3600.0
+MUTE_HOURS = 24
+
 # Telegram anonim guruh admini bot ID si
 GROUP_ANONYMOUS_BOT_ID = 1087968824
 
-# Qisqa muddatli kesh (Telegram API'ga ortiqcha so'rov yubormaslik uchun)
+# Kesh va holatlar
 _ADMIN_CACHE: dict[tuple[int, int], tuple[bool, float]] = {}
 _LINKED_CHAT_CACHE: dict[int, tuple[int | None, float]] = {}
 CACHE_TTL_SECONDS = 60.0
 
-# Health tekshiruvi uchun bot holati
+_STRIKES: dict[tuple[int, int], list[float]] = defaultdict(list)
+_GROUP_ACTIVITY: dict[int, dict[str, float | int | None]] = {}
 _STATE = {"polling_active": False}
 
 
 # ── Yordamchi funksiyalar ─────────────────────────────────────────────────────
 
+def is_allowed_target(raw: str) -> bool:
+    """Faqat o'z kanalingiz va adminingiz havolasiga ruxsat beradi."""
+    cleaned = raw.strip().rstrip(".,!?;:)").lower()
+    if cleaned.startswith("@"):
+        return cleaned[1:] in ALLOWED_HANDLES
+    for handle in ALLOWED_HANDLES:
+        if cleaned in (
+            f"https://t.me/{handle}",
+            f"http://t.me/{handle}",
+            f"t.me/{handle}",
+            f"https://telegram.me/{handle}",
+            f"telegram.me/{handle}",
+        ):
+            return True
+    return False
+
+
 async def is_admin(bot: Bot, chat_id: int, user_id: int) -> bool | None:
     """
     Foydalanuvchi admin/creator ekanligini tekshiradi (60s kesh).
-    Qaytaradi:
-      True  -> aniq admin/creator
-      False -> aniq oddiy a'zo
-      None  -> Telegram API xato berdi (noaniq holat, o'chirmaslik kerak)
+    True=admin, False=oddiy a'zo, None=API xato (fail-safe: o'chirmaymiz).
     """
     now = time.monotonic()
     key = (chat_id, user_id)
@@ -113,10 +210,7 @@ async def is_admin(bot: Bot, chat_id: int, user_id: int) -> bool | None:
 
 
 async def get_linked_chat_id(bot: Bot, chat_id: int) -> tuple[int | None, bool]:
-    """
-    Guruhga bog'langan o'z kanalingiz ID sini qaytaradi (60s kesh).
-    Qaytaradi: (linked_chat_id, ok). ok=False bo'lsa API xato bergan.
-    """
+    """Guruhga bog'langan o'z kanalingiz ID sini qaytaradi (60s kesh)."""
     now = time.monotonic()
     cached = _LINKED_CHAT_CACHE.get(chat_id)
     if cached and (now - cached[1]) < CACHE_TTL_SECONDS:
@@ -133,27 +227,15 @@ async def get_linked_chat_id(bot: Bot, chat_id: int) -> tuple[int | None, bool]:
 
 
 async def is_privileged_sender(message: Message) -> bool | None:
-    """
-    Adminlar, anonim adminlar va guruhga bog'langan o'z kanalingiz xabarlarini
-    o'chirilishdan himoya qiladi.
-    Qaytaradi:
-      True  -> himoyalangan (tegmaslik)
-      False -> oddiy a'zo yoki begona kanal (tekshiriladi)
-      None  -> API xatosi tufayli aniqlanmadi (ehtiyotdan tegmaslik)
-    """
+    """Adminlar, anonim adminlar va bog'langan o'z kanalingizni himoya qiladi."""
     if message.sender_chat:
-        # Anonim admin guruh nomidan yozmoqda
         if message.sender_chat.id == message.chat.id:
             return True
-
-        # Guruhga bog'langan o'z kanalingizni tekshiramiz
         linked_id, ok = await get_linked_chat_id(message.bot, message.chat.id)
         if not ok:
-            return None  # API xatosida ehtiyotdan o'chirmaymiz
+            return None
         if linked_id is not None and message.sender_chat.id == linked_id:
             return True
-
-        # Boshqa begona kanal nomidan post (is_automatic_forward bo'lmasa ham, bo'lsa ham)
         return False
 
     if message.is_automatic_forward:
@@ -169,43 +251,88 @@ async def is_privileged_sender(message: Message) -> bool | None:
 
 
 def has_hidden_or_plain_link(message: Message) -> bool:
-    """Matndagi oddiy linklarni ham, yashirin (text_link) havolalarni ham aniqlaydi."""
+    """Begona linklarni (oddiy va yashirin text_link) aniqlaydi; o'z linkimizga tegmaydi."""
     content = (message.text or message.caption or "").strip()
-    if content and LINK_PATTERN.search(content):
-        return True
+    if content:
+        for match in LINK_PATTERN.finditer(content):
+            if not is_allowed_target(match.group(0)):
+                return True
 
     entities = (message.entities or []) + (message.caption_entities or [])
     for ent in entities:
-        if ent.type in ("url", "text_link"):
-            return True
+        if ent.type == "text_link":
+            if not ent.url or not is_allowed_target(ent.url):
+                return True
+        elif ent.type == "url" and content:
+            url_slice = content[ent.offset : ent.offset + ent.length]
+            if not is_allowed_target(url_slice):
+                return True
 
     return False
 
 
 def has_inline_url_button(message: Message) -> bool:
-    """Xabar ostidagi inline tugmalarda url, login_url yoki web_app bor-yo'qligini tekshiradi."""
+    """Xabar ostidagi inline tugmalarda begona url/web_app bor-yo'qligini tekshiradi."""
     markup = message.reply_markup
     if not markup or not getattr(markup, "inline_keyboard", None):
         return False
 
     for row in markup.inline_keyboard:
         for btn in row:
-            if btn.url or btn.login_url or btn.web_app:
+            if btn.url and not is_allowed_target(btn.url):
+                return True
+            if btn.login_url or btn.web_app:
                 return True
 
     return False
 
 
 def has_spam_word(message: Message) -> bool:
-    """Aniq spam so'zlar bor-yo'qligini so'z chegarasi bilan tekshiradi."""
+    """Aniq spam so'zlar bor-yo'qligini tekshiradi."""
     content = message.text or message.caption or ""
-    if not content:
-        return False
-    return bool(SPAM_PATTERN.search(content))
+    return bool(content and SPAM_PATTERN.search(content))
 
 
-async def safe_delete(message: Message, reason: str) -> None:
-    """Xabarni o'chiradi; agar huquq bo'lmasa xatolikni logga yozadi."""
+def has_profanity(message: Message) -> bool:
+    """So'kinish / haqorat so'zlar bor-yo'qligini tekshiradi."""
+    content = message.text or message.caption or ""
+    return bool(content and PROFANITY_PATTERN.search(content))
+
+
+async def record_violation_and_maybe_mute(message: Message) -> None:
+    """1 soat ichida 3 marta qoida buzgan foydalanuvchini 24 soatga mute qiladi."""
+    if not message.from_user:
+        return
+
+    now = time.monotonic()
+    key = (message.chat.id, message.from_user.id)
+    recent = [t for t in _STRIKES[key] if (now - t) < STRIKE_WINDOW_SECONDS]
+    recent.append(now)
+    _STRIKES[key] = recent
+
+    if len(recent) >= STRIKE_LIMIT:
+        _STRIKES[key] = []
+        try:
+            await message.bot.restrict_chat_member(
+                chat_id=message.chat.id,
+                user_id=message.from_user.id,
+                permissions=ChatPermissions(can_send_messages=False),
+                until_date=timedelta(hours=MUTE_HOURS),
+            )
+            log.info(
+                "24 soatga cheklandi (mute) | chat=%s | user=%s",
+                message.chat.id,
+                message.from_user.id,
+            )
+        except Exception as e:
+            log.warning(
+                "Mute qilishda xato (guruhda 'Foydalanuvchilarni bloklash' huquqini yoqing): %s",
+                e,
+            )
+
+
+async def safe_delete(message: Message, reason: str, count_strike: bool = False) -> None:
+    """Xabarni o'chiradi va kerak bo'lsa qoidabuzarlikni hisoblaydi."""
     try:
         await message.delete()
         log.info(
@@ -215,13 +342,34 @@ async def safe_delete(message: Message, reason: str) -> None:
             getattr(message.from_user, "id", "?"),
             (message.text or message.caption or "")[:60],
         )
+        if count_strike:
+            await record_violation_and_maybe_mute(message)
     except Exception as e:
         log.warning("O'chirishda xato (%s): %s", reason, e)
+
+
+def mark_group_activity(chat_id: int) -> None:
+    """Guruhdagi faollik vaqtini belgilaydi (e'lon faqat faol guruhga ketishi uchun)."""
+    info = _GROUP_ACTIVITY.setdefault(
+        chat_id,
+        {"last_activity": 0.0, "last_promo": 0.0, "last_promo_msg_id": None},
+    )
+    info["last_activity"] = time.monotonic()
 
 
 # ── Handlerlar ────────────────────────────────────────────────────────────────
 
 def setup_handlers(dp: Dispatcher) -> None:
+
+    # 0) Shaxsiy chatda /start bosilganda
+    @dp.message(CommandStart(), F.chat.type == "private")
+    async def on_private_start(message: Message) -> None:
+        await message.answer(
+            START_TEXT,
+            parse_mode=ParseMode.HTML,
+            reply_markup=CONTACT_KEYBOARD,
+            disable_web_page_preview=True,
+        )
 
     # 1) "Falonchi N odam qo'shdi" — xizmat xabarini o'chiradi
     @dp.message(F.new_chat_members)
@@ -235,46 +383,82 @@ def setup_handlers(dp: Dispatcher) -> None:
         if message.chat.type in ("group", "supergroup"):
             await safe_delete(message, "left_chat_member")
 
-    # 3) Barcha oddiy xabarlar (matn, caption, forward, begona kanal, inline tugma)
+    # 3) Guruhdagi barcha xabarlar
     @dp.message(F.chat.type.in_({"group", "supergroup"}))
     async def on_group_message(message: Message) -> None:
+        mark_group_activity(message.chat.id)
+
         # True -> admin/o'z kanali; None -> API xato (fail-safe: o'chirmaymiz)
         if await is_privileged_sender(message) is not False:
             return
 
-        # Begona kanal nomidan yuborilgan har qanday xabar (from_user=None bo'lsa ham)
+        # Begona kanal nomidan post
         if message.sender_chat is not None:
-            await safe_delete(message, "foreign_channel_post")
+            await safe_delete(message, "foreign_channel_post", count_strike=True)
             return
 
-        # Boshqa kanal/chatdan forward qilingan xabar
+        # Forward qilingan xabar
         if message.forward_origin is not None:
-            await safe_delete(message, "forward")
+            await safe_delete(message, "forward", count_strike=True)
             return
 
-        # Link yoki yashirin text_link havola
+        # Begona link yoki yashirin text_link
         if has_hidden_or_plain_link(message):
-            await safe_delete(message, "link")
+            await safe_delete(message, "link", count_strike=True)
             return
 
         # Inline URL / web_app tugma
         if has_inline_url_button(message):
-            await safe_delete(message, "inline_url_button")
+            await safe_delete(message, "inline_url_button", count_strike=True)
             return
 
         # Aniq qimor/spam so'zlar
         if has_spam_word(message):
-            await safe_delete(message, "spam_word")
+            await safe_delete(message, "spam_word", count_strike=True)
             return
+
+        # So'kinish / haqorat
+        if has_profanity(message):
+            await safe_delete(message, "profanity", count_strike=True)
+            return
+
+
+# ── Kuniga 1-2 marta avtomatik e'lon ──────────────────────────────────────────
+
+async def promo_loop(bot: Bot) -> None:
+    """Har 12 soatda faol guruhga bitta toza e'lon yuboradi (eskisini o'chirib)."""
+    while True:
+        await asyncio.sleep(PROMO_CHECK_SECONDS)
+        now = time.monotonic()
+        for chat_id, info in list(_GROUP_ACTIVITY.items()):
+            last_act = float(info.get("last_activity") or 0.0)
+            last_promo = float(info.get("last_promo") or 0.0)
+            if last_act > last_promo and (now - last_promo) >= PROMO_INTERVAL_SECONDS:
+                old_msg_id = info.get("last_promo_msg_id")
+                if old_msg_id:
+                    try:
+                        await bot.delete_message(chat_id, int(old_msg_id))
+                    except Exception:
+                        pass
+                try:
+                    sent = await bot.send_message(
+                        chat_id=chat_id,
+                        text=PROMO_TEXT,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=CONTACT_KEYBOARD,
+                        disable_web_page_preview=True,
+                    )
+                    info["last_promo"] = now
+                    info["last_promo_msg_id"] = sent.message_id
+                    log.info("E'lon yuborildi | chat=%s | msg=%s", chat_id, sent.message_id)
+                except Exception as e:
+                    log.warning("E'lon yuborishda xato (chat=%s): %s", chat_id, e)
 
 
 # ── Web-server (Render / UptimeRobot / Railway uchun) ─────────────────────────
 
 async def start_web_server() -> web.AppRunner:
-    """
-    Cloud platforma bergan PORT bo'yicha tinglaydi.
-    Polling ishlab turganda 200 OK, to'xtagan bo'lsa 503 qaytaradi.
-    """
+    """Polling ishlab turganda 200 OK, to'xtagan bo'lsa 503 qaytaradi."""
     app = web.Application()
 
     async def health(_: web.Request) -> web.Response:
@@ -306,6 +490,7 @@ async def main() -> None:
     setup_handlers(dp)
 
     runner = await start_web_server()
+    promo_task = asyncio.create_task(promo_loop(bot))
     log.info("Bot polling rejimida ishga tushmoqda...")
 
     try:
@@ -317,6 +502,7 @@ async def main() -> None:
         )
     finally:
         _STATE["polling_active"] = False
+        promo_task.cancel()
         await runner.cleanup()
         await bot.session.close()
         log.info("Bot to'xtatildi.")
