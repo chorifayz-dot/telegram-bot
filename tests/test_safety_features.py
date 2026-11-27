@@ -1,0 +1,293 @@
+import asyncio
+import tempfile
+import unittest
+from collections import OrderedDict
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import bot
+import content_generation
+import content_publisher
+
+
+class ChannelGateTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        bot._CHANNEL_MEMBER_CACHE.clear()
+        bot._CHANNEL_MEMBER_TASKS.clear()
+        bot._CHANNEL_MEMBER_GENERATIONS.clear()
+        bot._CHANNEL_MEMBER_TASKS_LOCK = asyncio.Lock()
+        bot._CHANNEL_GATE_INFLIGHT_LOCK = asyncio.Lock()
+        bot._CHANNEL_MEMBER_LOOKUP_LIMIT = asyncio.Semaphore(10)
+
+    async def test_membership_lookup_is_shared_and_cached(self):
+        class FakeBot:
+            def __init__(self):
+                self.calls = 0
+
+            async def get_chat_member(self, chat_id, user_id):
+                self.calls += 1
+                await asyncio.sleep(0.01)
+                return SimpleNamespace(status="member")
+
+        fake = FakeBot()
+        results = await asyncio.gather(
+            bot.get_channel_subscription_status(fake, -100, 51),
+            bot.get_channel_subscription_status(fake, -100, 51),
+            bot.get_channel_subscription_status(fake, -100, 51),
+        )
+        self.assertEqual(results, [True, True, True])
+        self.assertEqual(fake.calls, 1)
+
+        self.assertTrue(await bot.get_channel_subscription_status(fake, -100, 51))
+        self.assertEqual(fake.calls, 1)
+        self.assertTrue(await bot.get_channel_subscription_status(fake, -100, 51, force_refresh=True))
+        self.assertEqual(fake.calls, 2)
+
+    async def test_existing_non_subscriber_message_is_deleted_without_durable_store(self):
+        class FakeBot:
+            def __init__(self):
+                self.channel_lookups = 0
+                self.send_message = AsyncMock()
+                self.restrict_chat_member = AsyncMock(side_effect=AssertionError("must not restrict without storage"))
+
+            async def get_chat_member(self, chat_id, user_id):
+                if chat_id == content_publisher.CHANNEL_ID:
+                    self.channel_lookups += 1
+                    return SimpleNamespace(status="left")
+                return SimpleNamespace(status="member")
+
+        fake_bot = FakeBot()
+        chat_id, user_id = -100123, 987
+
+        def make_message():
+            return SimpleNamespace(
+                bot=fake_bot,
+                chat=SimpleNamespace(id=chat_id, type="supergroup"),
+                from_user=SimpleNamespace(id=user_id, is_bot=False),
+                text="A test question",
+                caption=None,
+                delete=AsyncMock(),
+            )
+
+        with (
+            patch.object(bot, "CHANNEL_GATE_ENABLED", True),
+            patch.dict(bot._STATE, {"content_store_ready": False}),
+            patch.object(bot, "_CHANNEL_PROMPT_LAST_SENT", OrderedDict()),
+        ):
+            first = make_message()
+            self.assertTrue(await bot.enforce_channel_subscription_on_message(first))
+            first.delete.assert_awaited_once()
+            fake_bot.send_message.assert_awaited_once()
+            fake_bot.restrict_chat_member.assert_not_awaited()
+
+            second = make_message()
+            self.assertTrue(await bot.enforce_channel_subscription_on_message(second))
+            second.delete.assert_awaited_once()
+            self.assertEqual(fake_bot.channel_lookups, 1)
+            fake_bot.send_message.assert_awaited_once()
+
+    def test_subscription_and_restore_permission_checks(self):
+        self.assertTrue(bot.is_channel_subscriber(SimpleNamespace(status="member")))
+        self.assertFalse(bot.is_channel_subscriber(SimpleNamespace(status="left")))
+        self.assertTrue(
+            bot.is_channel_subscriber(SimpleNamespace(status="restricted", is_member=True))
+        )
+        self.assertFalse(
+            bot.is_channel_subscriber(SimpleNamespace(status="restricted", is_member=False))
+        )
+
+        gated_member = SimpleNamespace(
+            status="restricted",
+            is_member=True,
+            can_send_messages=False,
+            can_send_audios=False,
+            can_send_documents=False,
+            can_send_photos=False,
+            can_send_videos=False,
+            can_send_video_notes=False,
+            can_send_voice_notes=False,
+            can_send_polls=False,
+            can_send_other_messages=False,
+            can_add_web_page_previews=False,
+        )
+        self.assertTrue(bot._is_full_channel_gate_restriction(gated_member))
+        gated_member.can_send_photos = True
+        self.assertFalse(bot._is_full_channel_gate_restriction(gated_member))
+        self.assertFalse("пуллик" in bot.START_TEXT.lower())
+
+
+class ContentSafetyTests(unittest.TestCase):
+    def test_gemini_text_request_uses_grounded_search_without_storage(self):
+        async def run_case():
+            citation_url = "https://government.ru/news/123"
+            response = {
+                "status": "completed",
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    '{"publishable":true,"headline":"Расмий хабар",'
+                                    '"body":"🔹 Расмий маълумотни текширинг.",'
+                                    f'"source_url":"{citation_url}","source_title":"Хабар",'
+                                    '"image_prompt":"Neutral image","skip_reason":""}'
+                                ),
+                                "annotations": [
+                                    {"type": "url_citation", "url": citation_url, "title": "Official source"}
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+            with patch.object(
+                content_generation,
+                "_gemini_interaction",
+                new=AsyncMock(return_value=response),
+            ) as request:
+                draft, sources = await content_generation._gemini_json_request([])
+            payload = request.await_args.args[0]
+            self.assertEqual(payload["tools"], [{"type": "google_search"}])
+            self.assertIs(payload["store"], False)
+            self.assertEqual(draft["source_url"], citation_url)
+            self.assertEqual(sources[0]["title"], "Official source")
+
+        asyncio.run(run_case())
+
+    def test_source_allowlist_and_response_citations(self):
+        self.assertTrue(content_generation._is_allowed_source("https://government.ru/news/123"))
+        self.assertTrue(content_generation._is_allowed_source("https://xn--b1aew.xn--p1ai/news"))
+        self.assertFalse(content_generation._is_allowed_source("http://government.ru/news"))
+        self.assertFalse(content_generation._is_allowed_source("https://government.ru.attacker.example/news"))
+        self.assertFalse(content_generation._is_allowed_source("https://government.ru:444/news"))
+
+        text, sources = content_generation._response_text_and_sources(
+            {
+                "steps": [
+                    {
+                        "type": "model_output",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": '{"publishable": false}',
+                                "annotations": [
+                                    {
+                                        "type": "url_citation",
+                                        "url": "https://government.ru/news/123",
+                                        "title": "Official notice",
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            }
+        )
+        self.assertEqual(content_generation._parse_json_object(text), {"publishable": False})
+        self.assertEqual(sources[0]["title"], "Official notice")
+
+    def test_pending_gate_state_persists_prior_permissions(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = str(Path(temp_dir) / "gate.sqlite3")
+            with (
+                patch.object(content_publisher, "CONTENT_DB_PATH", db_path),
+                patch.object(content_publisher, "CONTENT_STORAGE_PERSISTENT", True),
+            ):
+                content_publisher.init_content_store()
+                snapshot = {"can_send_messages": True, "can_send_photos": False}
+                content_publisher.register_channel_gate(100, 200, snapshot, None)
+                self.assertEqual(
+                    content_publisher.get_channel_gate_restore_state(100, 200),
+                    {"previous_permissions": snapshot, "previous_until_date": None},
+                )
+                content_publisher.supersede_channel_gate(100, 200)
+                self.assertIsNone(content_publisher.get_channel_gate_restore_state(100, 200))
+
+    def test_persistent_gate_restores_group_defaults(self):
+        async def run_case(db_path):
+            bot._CHANNEL_GATE_INFLIGHT_LOCK = asyncio.Lock()
+            class FakeBot:
+                def __init__(self):
+                    self.member = SimpleNamespace(status="member", is_member=True)
+                    self.actions = []
+
+                async def restrict_chat_member(self, **kwargs):
+                    self.actions.append(kwargs)
+                    if len(self.actions) == 1:
+                        self.member = SimpleNamespace(
+                            status="restricted",
+                            is_member=True,
+                            until_date=None,
+                            **{name: False for name in bot._CHANNEL_GATE_PERMISSIONS},
+                        )
+
+                async def get_chat_member(self, chat_id, user_id):
+                    return self.member
+
+                async def get_chat(self, chat_id):
+                    return SimpleNamespace(
+                        permissions=bot.ChatPermissions(can_send_messages=True, can_send_photos=True)
+                    )
+
+            fake_bot = FakeBot()
+            with (
+                patch.object(content_publisher, "CONTENT_DB_PATH", db_path),
+                patch.object(content_publisher, "CONTENT_STORAGE_PERSISTENT", True),
+            ):
+                content_publisher.init_content_store()
+                applied = await bot._apply_channel_gate(fake_bot, -100, 73, None, None)
+                self.assertEqual(applied, (True, True))
+                self.assertTrue(await bot._restore_channel_gate(fake_bot, -100, 73))
+                self.assertEqual(len(fake_bot.actions), 2)
+                self.assertFalse(fake_bot.actions[0]["permissions"].can_send_messages)
+                self.assertTrue(fake_bot.actions[1]["permissions"].can_send_messages)
+                self.assertTrue(fake_bot.actions[1]["permissions"].can_send_photos)
+                self.assertIsNone(content_publisher.get_channel_gate_restore_state(-100, 73))
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            asyncio.run(run_case(str(Path(temp_dir) / "gate.sqlite3")))
+
+    def test_image_failure_still_delivers_text_preview(self):
+        async def run_case():
+            fake_bot = SimpleNamespace(send_message=AsyncMock())
+            citation_url = "https://government.ru/news/123"
+            draft = {
+                "publishable": True,
+                "headline": "Расмий маълумот",
+                "body": "🔹 Миграция қоидаларини расмий манбадан текширинг.",
+                "source_url": citation_url,
+                "source_title": "Model title is ignored for a verified citation",
+                "image_prompt": "A calm public information scene",
+                "skip_reason": "",
+            }
+            sources = [{"url": citation_url, "title": "Расмий манба сарлавҳаси"}]
+            with (
+                patch.object(content_generation, "BOT_ADMIN_ID", 999),
+                patch.object(content_generation, "claim_ai_generation", return_value=True),
+                patch.object(content_generation, "recent_ai_titles", return_value=[]),
+                patch.object(content_generation, "_gemini_json_request", new=AsyncMock(return_value=(draft, sources))),
+                patch.object(content_generation, "_generate_image", new=AsyncMock(side_effect=RuntimeError("image unavailable"))) as image_call,
+                patch.object(content_generation, "create_draft", return_value=17) as create_call,
+                patch.object(content_generation, "finish_ai_generation") as finish_call,
+                patch.object(content_generation, "_IMAGE_FAILED_DATE", ""),
+            ):
+                await content_generation._generate_slot(fake_bot, "2026-11-27-08:00")
+
+            image_call.assert_awaited_once()
+            create_call.assert_called_once()
+            self.assertIsNone(create_call.call_args.args[1])
+            self.assertEqual(fake_bot.send_message.await_count, 1)
+            preview = fake_bot.send_message.await_args.kwargs["text"]
+            self.assertIn("Расмий манба сарлавҳаси", preview)
+            self.assertIn("матнли қоралама сақланди", preview)
+            self.assertIn("Тасдиқламасангиз каналга чиқмайди", preview)
+            self.assertEqual(finish_call.call_args.args[:2], ("2026-11-27-08:00", "previewed"))
+
+        asyncio.run(run_case())
+
+
+if __name__ == "__main__":
+    unittest.main()
