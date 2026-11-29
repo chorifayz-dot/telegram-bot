@@ -11,11 +11,11 @@ Guruh moderatsiyasi va foydalanuvchilarni rasmiy aloqa kanaliga yo'naltirish uch
 - ✅ **Admin, creator, anonim admin va bog'langan o'z kanalingiz** xabarlariga **tegmaydi** (API xatolik bersa ham ehtiyotdan o'chirmaydi)
 - ✅ Shaxsiy chatdagi `/start` menyusi mavzu tanlash va rasmiy admin/kanalga o'tishga yordam beradi; bot hujjat yig'maydi va huquqiy xulosa bermaydi
 - ✅ Admin `/draft` orqali yozgan qoralama faqat **Tasdiqlash** bosilgandan keyin navbatga tushadi; **Rad etish** yoki tasdiqlamaslik postni chiqarmaydi
-- ✅ Tasdiqlangan post keyingi bo'sh vaqtga qo'yiladi va `@zapret_reestr_ochish` kanaliga yuboriladi; ulangan guruhda ham ko'rinadi
+- ✅ Tasdiqlangan post keyingi bo'sh vaqtga qo'yiladi va `@deport_zapreet_ochish` kanaliga yuboriladi; ulangan guruhda ham ko'rinadi
 - ✅ Boshlang'ich post vaqtlari 13:00 va 19:00, `Asia/Tashkent`; vaqtlar hostingda o'zgartiriladi
-- ✅ Yangi va avvaldan bor a'zolarning kanalga obunasi xabar yozishga uringanda tekshiriladi; obunasi bo'lmasa, xabari guruhda qoldirilmaydi
+- ✅ Obunasi yo'q a'zoning birinchi ikki xabari qoldirilib, har ikkalasiga kanalga qo'shilish haqida javob-ogohlantirish beriladi; uchinchi va keyingi obunasiz xabarlari o'chiriladi
 - ✅ Kanal obunasi natijasi 60 soniya keshlanadi, parallel tekshiruvlar birlashtiriladi; Telegram API xato bersa, mijoz xabari o'chirilmaydi
-- ✅ Doimiy saqlagich sozlangan bo'lsa, obunasi yo'q a'zo vaqtincha cheklanadi va obunani tasdiqlaganda avvalgi huquqlari tiklanadi
+- ✅ Obunani tekshirish tugmasi bosilganda kanal holati yangidan tekshiriladi va ogohlantirishlar hisoblagichi nolga tushadi
 - ✅ Uch marta aniqlangan qoidabuzarlikdan keyin foydalanuvchini 24 soatga cheklash funksiyasi mavjud; bu uchun botga **Restrict members** huquqi kerak
 - ℹ️ AI kontent yaratish hozircha ulanmagan; Gemini kaliti talab qilinmaydi va bot AI API'ga so'rov yubormaydi
 
@@ -33,9 +33,9 @@ Moderatsiya uchun bot guruhda **Admin** bo'lishi va kamida quyidagi huquqqa ega 
 
 Avtomatik 24 soatlik cheklov ishlashi uchun qo'shimcha **Restrict members** huquqini yoqing. Bu huquq bo'lmasa, xabar moderatsiyasi ishlashi mumkin, lekin cheklash bajarilmaydi.
 
-Kanalga a'zolikni tekshirish uchun bot rasmiy kanalda **Admin** bo'lishi shart; cheklov qo'yish uchun guruhda **Restrict members** ham kerak. Bot yangi a'zoning kirishida va har bir oddiy a'zo xabar yozganda tekshiradi. Telegram Bot API guruhdagi barcha a'zolar ro'yxatini bermaydi: avvaldan bor, lekin hali yozmagan odamni u birinchi xabar yuborishga uringanda aniqlaydi. Natija 60 soniya saqlanadi; kanaldan chiqish eng ko'pi bilan shu muddatdan keyingi birinchi xabarda bilinadi. API xato bersa, xabarga tegilmaydi.
+Kanal a'zoligini tekshirish uchun bot rasmiy kanalda **Admin** bo'lishi shart. Bot yangi a'zoni qo'shilishi bilanoq cheklamaydi: birinchi va ikkinchi obunasiz xabari qoladi va har biriga kanal hamda tekshirish tugmasi bilan javob beradi. Uchinchi va keyingi obunasiz xabarlar o'chiriladi. Telegram Bot API guruhdagi barcha a'zolar ro'yxatini bermaydi: avvaldan bor, lekin hali yozmagan odamni u birinchi xabar yuborishga uringanda aniqlaydi. Obuna natijasi 60 soniya keshlanadi, lekin tugma bosilganda yangidan tekshiriladi. API xato bersa, xabarga tegilmaydi.
 
-Doimiy saqlagich (Railway Volume yoki boshqa doimiy disk) ulangan bo'lsa, obunachi bo'lmagan a'zo vaqtincha cheklanadi va tasdiqdan keyin avvalgi huquqlari tiklanadi. Doimiy disk bo'lmasa, bot Telegram cheklovi qo'ymaydi: obunasiz yuborilgan xabarni o'chirib, kanalga qo'shilish/tasdiqlash tugmasini beradi. Bu qayta ishga tushganda mijozni tasodifan bloklangan holda qoldirmaslik uchun xavfsiz fallback.
+Ogohlantirishlar hisoblagichi bot qayta ishga tushganda boshidan boshlanadi. Bot kanal a'zoligini tekshira olmasa, xabarni o'chirmaydi.
 
 Botning shaxsiy menyusi foydalanuvchidan pasport yoki ish hujjatlarini so'ramaydi. Hujjatlarni botga yoki guruhga yubormaslik haqida eslatadi va rasmiy admin bilan bog'laydi.
 
@@ -43,14 +43,14 @@ Botning shaxsiy menyusi foydalanuvchidan pasport yoki ish hujjatlarini so'ramayd
 
 Bu funksiya sukut bo'yicha **o'chiq**. Ishlashi uchun:
 
-1. Botni `@zapret_reestr_ochish` kanaliga admin qilib qo'shing va **Post Messages** huquqini bering.
+1. Botni `@deport_zapreet_ochish` kanaliga admin qilib qo'shing va **Post Messages** huquqini bering.
 2. Botning shaxsiy chatida `/myid` yuborib, o'zingizning raqamli Telegram ID'ingizni oling. Hosting muhitiga `BOT_ADMIN_ID` qilib kiriting.
-3. Navbat va obuna cheklovi holatini saqlash uchun **doimiy disk** ulang. Railway Volume, masalan `/data` ga mount qilingan bo'lsa, `CONTENT_DB_PATH=/data/content_queue.sqlite3` qilib qo'ying va `CONTENT_STORAGE_PERSISTENT=true` ni faqat volume tayyor bo'lganda belgilang.
-4. Hosting muhitiga `POST_TIMEZONE=Asia/Tashkent` va `POST_TIMES=13:00,19:00` kiriting. Bular aralash auditoriya uchun sinov vaqtlari; kanal statistikasi asosida keyin o'zgartiring. `CHANNEL_ID` sukut bo'yicha `@zapret_reestr_ochish`.
+3. Tasdiqlangan postlar navbatini saqlash uchun **doimiy disk** ulang. Railway Volume, masalan `/data` ga mount qilingan bo'lsa, `CONTENT_DB_PATH=/data/content_queue.sqlite3` qilib qo'ying va `CONTENT_STORAGE_PERSISTENT=true` ni faqat volume tayyor bo'lganda belgilang.
+4. Hosting muhitiga `POST_TIMEZONE=Asia/Tashkent` va `POST_TIMES=13:00,19:00` kiriting. Bular aralash auditoriya uchun sinov vaqtlari; kanal statistikasi asosida keyin o'zgartiring. Kanal kodi ichida `@deport_zapreet_ochish` qilib belgilangan; Render'dagi eski `CHANNEL_ID` qiymati ishlatilmaydi.
 5. Botning shaxsiy chatida `/draft` va post matnini yuboring. Rasm qo'shsangiz, rasm caption'i `/draft` bilan boshlansin. Yangilikka sana va rasmiy manba havolasini qo'shing.
 6. Bot yuborgan preview'da **Tasdiqlash va jadvalga qo'shish** yoki **Rad etish** tugmasini bosing. Tasdiqlash darhol post qilmaydi; keyingi bo'sh vaqtni band qiladi. Jadval bo'lmasa, post yuborilmaydi.
 
-`CHANNEL_JOIN_URL` sukut bo'yicha `https://t.me/zapret_reestr_ochish`; kanal private bo'lsa, uni haqiqiy taklif havolasi bilan almashtiring. Obuna tekshiruvi `REQUIRE_CHANNEL_SUBSCRIPTION=true` bilan yoqiladi (sukut bo'yicha yoqilgan).
+Kanalga qo'shilish tugmasi `https://t.me/deport_zapreet_ochish` manziliga olib boradi. Obuna tekshiruvi `REQUIRE_CHANNEL_SUBSCRIPTION=true` bilan yoqiladi (sukut bo'yicha yoqilgan).
 
 ## Hozirgi post tartibi
 

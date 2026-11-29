@@ -20,7 +20,7 @@
 👤 Админ: @fayzullayev_ch
 📞 Россия рақами (Telegram, WhatsApp, IMO): +79055383900
 📞 Ўзбекистон рақами: +998902255539
-📢 Расмий канал: @zapret_reestr_ochish
+📢 Расмий канал: @deport_zapreet_ochish
 
 ## Ботнинг /start матни
 
@@ -36,7 +36,7 @@
 👤 Админ: @fayzullayev_ch
 📞 Россия рақами (Telegram, WhatsApp, IMO): +79055383900
 📞 Ўзбекистон рақами: +998902255539
-📢 Расмий канал: @zapret_reestr_ochish
+📢 Расмий канал: @deport_zapreet_ochish
 
 ## Қисқа контент режаси
 

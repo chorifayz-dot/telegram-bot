@@ -16,8 +16,9 @@ class ChannelGateTests(unittest.IsolatedAsyncioTestCase):
         bot._CHANNEL_MEMBER_CACHE.clear()
         bot._CHANNEL_MEMBER_TASKS.clear()
         bot._CHANNEL_MEMBER_GENERATIONS.clear()
+        bot._UNSUBSCRIBED_ATTEMPTS.clear()
+        bot._UNSUBSCRIBED_FLOW_LOCK = asyncio.Lock()
         bot._CHANNEL_MEMBER_TASKS_LOCK = asyncio.Lock()
-        bot._CHANNEL_GATE_INFLIGHT_LOCK = asyncio.Lock()
         bot._CHANNEL_MEMBER_LOOKUP_LIMIT = asyncio.Semaphore(10)
 
     async def test_membership_lookup_is_shared_and_cached(self):
@@ -44,17 +45,17 @@ class ChannelGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await bot.get_channel_subscription_status(fake, -100, 51, force_refresh=True))
         self.assertEqual(fake.calls, 2)
 
-    async def test_existing_non_subscriber_message_is_deleted_without_durable_store(self):
+    async def test_unsubscribed_member_gets_two_reply_warnings_before_deletion(self):
         class FakeBot:
             def __init__(self):
                 self.channel_lookups = 0
-                self.send_message = AsyncMock()
+                self.channel_status = "left"
                 self.restrict_chat_member = AsyncMock(side_effect=AssertionError("must not restrict without storage"))
 
             async def get_chat_member(self, chat_id, user_id):
                 if chat_id == content_publisher.CHANNEL_ID:
                     self.channel_lookups += 1
-                    return SimpleNamespace(status="left")
+                    return SimpleNamespace(status=self.channel_status)
                 return SimpleNamespace(status="member")
 
         fake_bot = FakeBot()
@@ -68,26 +69,63 @@ class ChannelGateTests(unittest.IsolatedAsyncioTestCase):
                 text="A test question",
                 caption=None,
                 delete=AsyncMock(),
+                reply=AsyncMock(),
             )
 
         with (
             patch.object(bot, "CHANNEL_GATE_ENABLED", True),
             patch.dict(bot._STATE, {"content_store_ready": False}),
-            patch.object(bot, "_CHANNEL_PROMPT_LAST_SENT", OrderedDict()),
+            patch.object(bot, "_UNSUBSCRIBED_ATTEMPTS", OrderedDict()),
         ):
             first = make_message()
-            self.assertTrue(await bot.enforce_channel_subscription_on_message(first))
-            first.delete.assert_awaited_once()
-            fake_bot.send_message.assert_awaited_once()
+            self.assertFalse(await bot.enforce_channel_subscription_on_message(first))
+            first.delete.assert_not_awaited()
+            first.reply.assert_awaited_once()
+            self.assertIn("биринчи огоҳлантириш", first.reply.await_args.args[0])
+            warning_markup = first.reply.await_args.kwargs["reply_markup"]
+            self.assertEqual(warning_markup.inline_keyboard[0][0].url, "https://t.me/deport_zapreet_ochish")
             fake_bot.restrict_chat_member.assert_not_awaited()
 
             second = make_message()
-            self.assertTrue(await bot.enforce_channel_subscription_on_message(second))
-            second.delete.assert_awaited_once()
+            self.assertFalse(await bot.enforce_channel_subscription_on_message(second))
+            second.delete.assert_not_awaited()
+            second.reply.assert_awaited_once()
+            self.assertIn("Иккинчи", second.reply.await_args.args[0])
+
+            third = make_message()
+            self.assertTrue(await bot.enforce_channel_subscription_on_message(third))
+            third.delete.assert_awaited_once()
+            third.reply.assert_not_awaited()
+
+            fourth = make_message()
+            self.assertTrue(await bot.enforce_channel_subscription_on_message(fourth))
+            fourth.delete.assert_awaited_once()
+            fourth.reply.assert_not_awaited()
             self.assertEqual(fake_bot.channel_lookups, 1)
-            fake_bot.send_message.assert_awaited_once()
+            fake_bot.restrict_chat_member.assert_not_awaited()
+
+            fake_bot.channel_status = "member"
+            bot.invalidate_channel_status(chat_id, user_id)
+            joined = make_message()
+            self.assertFalse(await bot.enforce_channel_subscription_on_message(joined))
+            joined.delete.assert_not_awaited()
+            joined.reply.assert_not_awaited()
+            self.assertNotIn((chat_id, user_id), bot._UNSUBSCRIBED_ATTEMPTS)
+
+            fake_bot.channel_status = "left"
+            bot.invalidate_channel_status(chat_id, user_id)
+            left_again = make_message()
+            self.assertFalse(await bot.enforce_channel_subscription_on_message(left_again))
+            left_again.delete.assert_not_awaited()
+            left_again.reply.assert_awaited_once()
+            self.assertIn("биринчи огоҳлантириш", left_again.reply.await_args.args[0])
 
     def test_subscription_and_restore_permission_checks(self):
+        self.assertEqual(content_publisher.CHANNEL_ID, "@deport_zapreet_ochish")
+        self.assertEqual(content_publisher.CHANNEL_JOIN_URL, "https://t.me/deport_zapreet_ochish")
+        self.assertTrue(bot.is_allowed_target("@deport_zapreet_ochish"))
+        self.assertTrue(bot.is_allowed_target("https://t.me/deport_zapreet_ochish"))
+        self.assertFalse(bot.is_allowed_target("@zapret_reestr_ochish"))
         self.assertTrue(bot.is_channel_subscriber(SimpleNamespace(status="member")))
         self.assertFalse(bot.is_channel_subscriber(SimpleNamespace(status="left")))
         self.assertTrue(
@@ -206,23 +244,20 @@ class ContentSafetyTests(unittest.TestCase):
                 content_publisher.supersede_channel_gate(100, 200)
                 self.assertIsNone(content_publisher.get_channel_gate_restore_state(100, 200))
 
-    def test_persistent_gate_restores_group_defaults(self):
+    def test_legacy_persistent_gate_restores_saved_permissions(self):
         async def run_case(db_path):
-            bot._CHANNEL_GATE_INFLIGHT_LOCK = asyncio.Lock()
             class FakeBot:
                 def __init__(self):
-                    self.member = SimpleNamespace(status="member", is_member=True)
+                    self.member = SimpleNamespace(
+                        status="restricted",
+                        is_member=True,
+                        until_date=None,
+                        **{name: False for name in bot._CHANNEL_GATE_PERMISSIONS},
+                    )
                     self.actions = []
 
                 async def restrict_chat_member(self, **kwargs):
                     self.actions.append(kwargs)
-                    if len(self.actions) == 1:
-                        self.member = SimpleNamespace(
-                            status="restricted",
-                            is_member=True,
-                            until_date=None,
-                            **{name: False for name in bot._CHANNEL_GATE_PERMISSIONS},
-                        )
 
                 async def get_chat_member(self, chat_id, user_id):
                     return self.member
@@ -238,13 +273,16 @@ class ContentSafetyTests(unittest.TestCase):
                 patch.object(content_publisher, "CONTENT_STORAGE_PERSISTENT", True),
             ):
                 content_publisher.init_content_store()
-                applied = await bot._apply_channel_gate(fake_bot, -100, 73, None, None)
-                self.assertEqual(applied, (True, True))
+                content_publisher.register_channel_gate(
+                    -100,
+                    73,
+                    {"can_send_messages": True, "can_send_photos": True},
+                    None,
+                )
                 self.assertTrue(await bot._restore_channel_gate(fake_bot, -100, 73))
-                self.assertEqual(len(fake_bot.actions), 2)
-                self.assertFalse(fake_bot.actions[0]["permissions"].can_send_messages)
-                self.assertTrue(fake_bot.actions[1]["permissions"].can_send_messages)
-                self.assertTrue(fake_bot.actions[1]["permissions"].can_send_photos)
+                self.assertEqual(len(fake_bot.actions), 1)
+                self.assertTrue(fake_bot.actions[0]["permissions"].can_send_messages)
+                self.assertTrue(fake_bot.actions[0]["permissions"].can_send_photos)
                 self.assertIsNone(content_publisher.get_channel_gate_restore_state(-100, 73))
 
         with tempfile.TemporaryDirectory() as temp_dir:

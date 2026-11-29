@@ -8,7 +8,7 @@ Vazifalar:
   2. Guruhda moderatsiya:
      - Oddiy a'zolar tashlaydigan begona linklar (http/https, t.me/, @username,
        yashirin text_link va inline URL/web_app tugmalar) ni o'chiradi
-       (o'z kanalingiz @zapret_reestr_ochish va admin @fayzullayev_ch bundan mustasno).
+       (o'z kanalingiz @deport_zapreet_ochish va admin @fayzullayev_ch bundan mustasno).
      - Boshqa kanal/guruhdan forward qilingan xabarlarni va begona kanal nomidan
        yuborilgan postlarni o'chiradi.
      - Aniq qimor/scam va so'kinish/haqorat so'zlarini o'chiradi (oddiy mijoz
@@ -61,7 +61,6 @@ from content_publisher import (
     init_content_store,
     publishing_config_error,
     reject_draft,
-    register_channel_gate,
     scheduled_publisher,
     supersede_channel_gate,
 )
@@ -90,7 +89,7 @@ PORT = get_port()
 
 # ── O'z kanalingiz va admin kontaktlari (oq ro'yxat va aloqa) ────────────────
 ALLOWED_HANDLES = {
-    "zapret_reestr_ochish",
+    "deport_zapreet_ochish",
     "fayzullayev_ch",
 }
 
@@ -105,7 +104,7 @@ START_TEXT = (
     "👤 <b>Админ:</b> @fayzullayev_ch\n"
     "📞 <b>Россия рақами</b> (Telegram, WhatsApp, IMO): <code>+79055383900</code>\n"
     "📞 <b>Ўзбекистон рақами:</b> <code>+998902255539</code>\n"
-    "📢 <b>Расмий канал:</b> @zapret_reestr_ochish"
+    "📢 <b>Расмий канал:</b> @deport_zapreet_ochish"
 )
 
 # Бу меню фақат мурожаатчини керакли йўналишга йўналтиради.
@@ -136,7 +135,7 @@ START_MENU_KEYBOARD = InlineKeyboardMarkup(
             ),
             InlineKeyboardButton(
                 text="📢 Расмий канал",
-                url="https://t.me/zapret_reestr_ochish",
+                url="https://t.me/deport_zapreet_ochish",
             ),
         ],
     ]
@@ -151,7 +150,7 @@ CONTACT_KEYBOARD = InlineKeyboardMarkup(
             ),
             InlineKeyboardButton(
                 text="📢 Расмий канал",
-                url="https://t.me/zapret_reestr_ochish",
+                url="https://t.me/deport_zapreet_ochish",
             ),
         ]
     ]
@@ -214,10 +213,9 @@ _CHANNEL_MEMBER_TASKS: dict[tuple[int, int], asyncio.Task] = {}
 _CHANNEL_MEMBER_GENERATIONS: dict[tuple[int, int], int] = defaultdict(int)
 _CHANNEL_MEMBER_TASKS_LOCK = asyncio.Lock()
 _CHANNEL_MEMBER_LOOKUP_LIMIT = asyncio.Semaphore(10)
-_CHANNEL_GATE_INFLIGHT: set[tuple[int, int]] = set()
-_CHANNEL_GATE_INFLIGHT_LOCK = asyncio.Lock()
-_CHANNEL_PROMPT_LAST_SENT: OrderedDict[tuple[int, int], float] = OrderedDict()
-CHANNEL_PROMPT_COOLDOWN_SECONDS = 300.0
+_UNSUBSCRIBED_ATTEMPTS: OrderedDict[tuple[int, int], int] = OrderedDict()
+_UNSUBSCRIBED_ATTEMPTS_MAX = 20_000
+_UNSUBSCRIBED_FLOW_LOCK = asyncio.Lock()
 _CHANNEL_GATE_PERMISSIONS = (
     "can_send_messages",
     "can_send_audios",
@@ -588,60 +586,6 @@ def is_channel_subscriber(member) -> bool:
     return member.status == "restricted" and bool(getattr(member, "is_member", False))
 
 
-def _channel_gate_permissions() -> ChatPermissions:
-    return ChatPermissions(**{name: False for name in _CHANNEL_GATE_PERMISSIONS})
-
-
-async def _apply_channel_gate(
-    bot: Bot,
-    chat_id: int,
-    user_id: int,
-    previous_permissions: dict | None,
-    previous_until_date: str | None,
-) -> tuple[bool, bool]:
-    """Apply a reversible gate once. Return (is_gated, newly_gated)."""
-    key = (chat_id, user_id)
-    async with _CHANNEL_GATE_INFLIGHT_LOCK:
-        if key in _CHANNEL_GATE_INFLIGHT:
-            return False, False
-        _CHANNEL_GATE_INFLIGHT.add(key)
-    try:
-        if previous_permissions is None:
-            try:
-                group = await bot.get_chat(chat_id)
-            except Exception as exc:
-                log.warning("Гуруҳнинг стандарт ҳуқуқлари текширилмади; чеклов қўйилмади (user=%s): %s", user_id, exc)
-                return False, False
-            if not _permissions_to_dict(group.permissions):
-                log.warning("Гуруҳ ҳуқуқлари сақлаш/тиклаш учун аниқ эмас; чеклов қўйилмади (user=%s)", user_id)
-                return False, False
-        try:
-            if is_channel_gate_pending(chat_id, user_id):
-                return True, False
-            register_channel_gate(chat_id, user_id, previous_permissions, previous_until_date)
-        except Exception as exc:
-            log.warning("Канал текшируви сақланмади; аъзога чеклов қўйилмади (user=%s): %s", user_id, exc)
-            return False, False
-
-        try:
-            await bot.restrict_chat_member(
-                chat_id=chat_id,
-                user_id=user_id,
-                permissions=_channel_gate_permissions(),
-            )
-        except Exception as exc:
-            try:
-                complete_channel_gate(chat_id, user_id)
-            except Exception:
-                log.exception("Муваффақиятсиз канал текшируви ҳолатини тозалаб бўлмади (user=%s)", user_id)
-            log.warning("Каналга аъзо бўлмаган аъзони вақтинча чеклаб бўлмади (user=%s): %s", user_id, exc)
-            return False, False
-        return True, True
-    finally:
-        async with _CHANNEL_GATE_INFLIGHT_LOCK:
-            _CHANNEL_GATE_INFLIGHT.discard(key)
-
-
 async def _restore_channel_gate(bot: Bot, chat_id: int, user_id: int) -> bool:
     """Restore the pre-gate permissions without undoing a later moderator change."""
     state = get_channel_gate_restore_state(chat_id, user_id)
@@ -682,125 +626,52 @@ async def _restore_channel_gate(bot: Bot, chat_id: int, user_id: int) -> bool:
     return True
 
 
-async def _send_channel_gate_prompt(
-    bot: Bot,
-    chat_id: int,
-    user_id: int,
-    *,
-    restore_on_failure: bool = True,
-) -> bool:
+def _record_unsubscribed_attempt(chat_id: int, user_id: int) -> int:
     key = (chat_id, user_id)
-    now = time.monotonic()
-    last_sent = _CHANNEL_PROMPT_LAST_SENT.get(key)
-    if last_sent is not None and now - last_sent < CHANNEL_PROMPT_COOLDOWN_SECONDS:
-        return True
-    _CHANNEL_PROMPT_LAST_SENT[key] = now
-    _CHANNEL_PROMPT_LAST_SENT.move_to_end(key)
-    while len(_CHANNEL_PROMPT_LAST_SENT) > 10_000:
-        _CHANNEL_PROMPT_LAST_SENT.popitem(last=False)
+    attempt = min(_UNSUBSCRIBED_ATTEMPTS.get(key, 0) + 1, 3)
+    _UNSUBSCRIBED_ATTEMPTS[key] = attempt
+    _UNSUBSCRIBED_ATTEMPTS.move_to_end(key)
+    while len(_UNSUBSCRIBED_ATTEMPTS) > _UNSUBSCRIBED_ATTEMPTS_MAX:
+        _UNSUBSCRIBED_ATTEMPTS.popitem(last=False)
+    return attempt
+
+
+async def _reply_channel_subscription_warning(message: Message, attempt: int) -> bool:
+    user = message.from_user
+    if user is None:
+        return False
+    if attempt == 1:
+        warning = (
+            "⚠️ Гуруҳда ёзиш учун расмий каналга аъзо бўлиб, «Обунани текшириш»ни босинг. "
+            "Бу биринчи огоҳлантириш: ҳозирги хабарингиз қолади. Кейинги битта обунасиз хабарингиз ҳам қолади; "
+            "ундан кейинги хабарлар ўчирилади."
+        )
+    else:
+        warning = (
+            "⚠️ Иккинчи ва охирги огоҳлантириш: расмий каналга аъзо бўлиб, обунани текширинг. "
+            "Кейинги обунасиз хабарингиз ўчирилади."
+        )
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📢 Расмий каналга қўшилиш", url=CHANNEL_JOIN_URL)],
-            [InlineKeyboardButton(text="✅ Обунани текшириш", callback_data=f"gate:verify:{user_id}")],
+            [InlineKeyboardButton(text="✅ Обунани текшириш", callback_data=f"gate:verify:{user.id}")],
         ]
     )
     try:
-        await bot.send_message(
-            chat_id,
-            "⚠️ Гуруҳда ёзиш учун расмий каналга аъзо бўлинг. Аъзо бўлгач, «Обунани текшириш»ни босинг.",
+        await message.reply(
+            warning,
             reply_markup=keyboard,
             disable_web_page_preview=True,
         )
         return True
     except Exception as exc:
-        log.warning("Каналга аъзолик йўриқномаси юборилмади (user=%s): %s", user_id, exc)
-        if restore_on_failure:
-            try:
-                await _restore_channel_gate(bot, chat_id, user_id)
-            except Exception:
-                log.exception("Йўриқнома юборилмаган аъзонинг аввалги ҳуқуқлари тикланмади (user=%s)", user_id)
+        # Keep the first two member messages even when the warning cannot be sent.
+        log.warning("Каналга аъзолик огоҳлантириши жавоб қилиб юборилмади (user=%s): %s", user.id, exc)
         return False
 
 
-async def gate_new_members_on_channel(message: Message) -> None:
-    """Restrict only newly joined non-subscribers; channel API errors fail open."""
-    if (
-        not CHANNEL_GATE_ENABLED
-        or not _STATE["content_store_ready"]
-        or message.chat.type != "supergroup"
-        or not message.new_chat_members
-    ):
-        return
-
-    semaphore = asyncio.Semaphore(4)
-
-    async def check_member(user):
-        if user.is_bot or user.id == message.bot.id:
-            return None
-        async with semaphore:
-            try:
-                group_member = await message.bot.get_chat_member(message.chat.id, user.id)
-            except Exception as exc:
-                log.warning("Янги аъзо статуси текширилмади (user=%s): %s", user.id, exc)
-                return None
-            if group_member.status in ("administrator", "creator", "restricted"):
-                return None
-            if group_member.status != "member":
-                return None
-
-            subscribed = await get_channel_subscription_status(
-                message.bot,
-                message.chat.id,
-                user.id,
-                force_refresh=True,
-            )
-            if subscribed is not False:
-                return None
-
-            gated, newly_gated = await _apply_channel_gate(
-                message.bot,
-                message.chat.id,
-                user.id,
-                None,
-                None,
-            )
-            if not gated or not newly_gated:
-                return None
-            return user
-
-    results = await asyncio.gather(*(check_member(user) for user in message.new_chat_members))
-    gated_users = [user for user in results if user is not None]
-    for start in range(0, len(gated_users), 20):
-        batch = gated_users[start : start + 20]
-        rows = [[InlineKeyboardButton(text="📢 Расмий каналга қўшилиш", url=CHANNEL_JOIN_URL)]]
-        for user in batch:
-            display_name = (f"@{user.username}" if user.username else user.full_name).strip() or "Янги аъзо"
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        text=f"✅ {display_name[:24]} — текшириш",
-                        callback_data=f"gate:verify:{user.id}",
-                    )
-                ]
-            )
-        try:
-            await message.bot.send_message(
-                message.chat.id,
-                "⚠️ Гуруҳда ёзиш учун расмий каналга аъзо бўлинг. Кейин исмингиз ёнидаги текшириш тугмасини босинг.",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-                disable_web_page_preview=True,
-            )
-        except Exception as exc:
-            log.warning("Канал обунаси ҳақида йўриқнома юборилмади (chat=%s): %s", message.chat.id, exc)
-            for user in batch:
-                try:
-                    await _restore_channel_gate(message.bot, message.chat.id, user.id)
-                except Exception:
-                    log.exception("Йўриқнома юборилмаган аъзонинг чеклови тикланмади (user=%s)", user.id)
-
-
 async def enforce_channel_subscription_on_message(message: Message) -> bool:
-    """Gate existing as well as new members; API failures leave messages untouched."""
+    """Warn twice without removing messages, then delete further unsubscribed posts."""
     user = message.from_user
     if (
         not CHANNEL_GATE_ENABLED
@@ -811,75 +682,46 @@ async def enforce_channel_subscription_on_message(message: Message) -> bool:
         return False
 
     subscribed = await get_channel_subscription_status(message.bot, message.chat.id, user.id)
-    if subscribed is not False:
+    if subscribed is True:
+        _UNSUBSCRIBED_ATTEMPTS.pop((message.chat.id, user.id), None)
+        return False
+    if subscribed is None:
         return False
 
-    if not _STATE["content_store_ready"]:
-        # Without durable storage never put a persistent Telegram restriction
-        # on a user whose prior permissions cannot be restored after restart.
-        await safe_delete(message, "channel_subscription_required")
-        await _send_channel_gate_prompt(
-            message.bot,
-            message.chat.id,
-            user.id,
-            restore_on_failure=False,
-        )
-        return True
+    async with _UNSUBSCRIBED_FLOW_LOCK:
+        # A verification button may have refreshed membership while this update
+        # waited for the warning flow.
+        subscribed = await get_channel_subscription_status(message.bot, message.chat.id, user.id)
+        if subscribed is True:
+            _UNSUBSCRIBED_ATTEMPTS.pop((message.chat.id, user.id), None)
+            return False
+        if subscribed is None:
+            return False
 
-    already_pending = False
-    try:
-        already_pending = is_channel_gate_pending(message.chat.id, user.id)
-    except Exception as exc:
-        log.warning("Канал текшируви ҳолати ўқилмади; хабар ўчирилди, чеклов ўзгартирилмади (user=%s): %s", user.id, exc)
+        # Rescue any user restricted by an older bot version. Do not replace the
+        # saved permission snapshot until they verify their subscription.
+        if _STATE["content_store_ready"]:
+            try:
+                if is_channel_gate_pending(message.chat.id, user.id):
+                    await safe_delete(message, "legacy_channel_gate_pending")
+                    return True
+            except Exception as exc:
+                log.warning("Эски канал чеклови ҳолати ўқилмади (user=%s): %s", user.id, exc)
+
+        attempt = _record_unsubscribed_attempt(message.chat.id, user.id)
+        if attempt <= 2:
+            sent = await _reply_channel_subscription_warning(message, attempt)
+            if not sent:
+                key = (message.chat.id, user.id)
+                if attempt <= 1:
+                    _UNSUBSCRIBED_ATTEMPTS.pop(key, None)
+                else:
+                    _UNSUBSCRIBED_ATTEMPTS[key] = attempt - 1
+            # Let the ordinary spam/link moderation continue for these two posts.
+            return False
+
         await safe_delete(message, "channel_subscription_required")
         return True
-
-    if already_pending:
-        await safe_delete(message, "channel_subscription_required")
-        return True
-
-    # Only fetch a member snapshot when a durable gate is about to be applied.
-    # Regular messages otherwise rely on the 60-second admin cache and member
-    # update invalidation, avoiding an extra Telegram API call per message.
-    try:
-        group_member = await message.bot.get_chat_member(message.chat.id, user.id)
-    except Exception as exc:
-        log.warning("Гуруҳдаги аъзо ҳуқуқи текширилмади; хабар ўчирилди, чеклов ўзгартирилмади (user=%s): %s", user.id, exc)
-        await safe_delete(message, "channel_subscription_required")
-        return True
-    if group_member.status in ("administrator", "creator"):
-        _ADMIN_CACHE[(message.chat.id, user.id)] = (True, time.monotonic())
-        invalidate_channel_status(message.chat.id, user.id)
-        return True
-    if group_member.status not in ("member", "restricted"):
-        return False
-
-    previous_permissions = (
-        _member_permission_snapshot(group_member)
-        if group_member.status == "restricted"
-        else None
-    )
-    previous_until_date = _serialize_until_date(getattr(group_member, "until_date", None))
-    gated, newly_gated = await _apply_channel_gate(
-        message.bot,
-        message.chat.id,
-        user.id,
-        previous_permissions,
-        previous_until_date,
-    )
-    await safe_delete(message, "channel_subscription_required")
-    if gated and newly_gated:
-        await _send_channel_gate_prompt(message.bot, message.chat.id, user.id)
-    elif not gated:
-        # Deletion still enforces the visible group rule if Telegram cannot
-        # apply member restrictions; the verification path never unmutes them.
-        await _send_channel_gate_prompt(
-            message.bot,
-            message.chat.id,
-            user.id,
-            restore_on_failure=False,
-        )
-    return True
 
 
 # ── Handlerlar ────────────────────────────────────────────────────────────────
@@ -1066,9 +908,10 @@ def setup_handlers(dp: Dispatcher) -> None:
             if not subscribed:
                 await callback.answer("Аввал расмий каналга аъзо бўлинг, кейин текширишни босинг.", show_alert=True)
                 return
-            # In non-persistent mode unsubscribed posts are deleted rather than
-            # leaving a Telegram mute that could not safely be restored.
+            # No restriction is active for new join checks; successful
+            # verification clears the two-warning counter.
             _cache_channel_status((chat_id, target_user_id), True)
+            _UNSUBSCRIBED_ATTEMPTS.pop((chat_id, target_user_id), None)
             await callback.answer("Обуна тасдиқланди. Кейинги хабарингиз гуруҳда кўринади.")
             rows = []
             if callback.message.reply_markup:
@@ -1113,6 +956,7 @@ def setup_handlers(dp: Dispatcher) -> None:
                 await callback.answer("Аввал расмий каналга аъзо бўлинг, кейин текширишни босинг.", show_alert=True)
                 return
             _cache_channel_status((chat_id, target_user_id), True)
+            _UNSUBSCRIBED_ATTEMPTS.pop((chat_id, target_user_id), None)
             await callback.answer("Обуна тасдиқланди. Кейинги хабарингиз гуруҳда кўринади.")
             try:
                 await callback.message.edit_reply_markup(reply_markup=None)
@@ -1163,6 +1007,7 @@ def setup_handlers(dp: Dispatcher) -> None:
 
         invalidate_channel_status(chat_id, target_user_id)
         _cache_channel_status((chat_id, target_user_id), True)
+        _UNSUBSCRIBED_ATTEMPTS.pop((chat_id, target_user_id), None)
 
         await callback.answer("Обуна тасдиқланди. Гуруҳда ёзиш ҳуқуқи тикланди.")
         rows = []
@@ -1198,7 +1043,6 @@ def setup_handlers(dp: Dispatcher) -> None:
     async def on_new_members(message: Message) -> None:
         if message.chat.type in ("group", "supergroup"):
             await safe_delete(message, "new_chat_members")
-            await gate_new_members_on_channel(message)
 
     # 2) "Falonchi guruhdan chiqdi" — xizmat xabarini o'chiradi
     @dp.message(F.left_chat_member)

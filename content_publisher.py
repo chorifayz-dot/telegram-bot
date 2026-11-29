@@ -18,8 +18,10 @@ from aiogram import Bot
 
 log = logging.getLogger(__name__)
 
-CHANNEL_ID = os.getenv("CHANNEL_ID", "@zapret_reestr_ochish").strip()
-CHANNEL_JOIN_URL = os.getenv("CHANNEL_JOIN_URL", "https://t.me/zapret_reestr_ochish").strip() or "https://t.me/zapret_reestr_ochish"
+# This bot's public channel is fixed here so a stale Render environment value
+# cannot silently send membership checks or posts to the previous channel.
+CHANNEL_ID = "@deport_zapreet_ochish"
+CHANNEL_JOIN_URL = "https://t.me/deport_zapreet_ochish"
 CHANNEL_GATE_ENABLED = os.getenv("REQUIRE_CHANNEL_SUBSCRIPTION", "true").strip().lower() in {
     "1",
     "true",
