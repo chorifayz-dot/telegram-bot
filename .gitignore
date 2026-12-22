@@ -1,5 +1,6 @@
 # Git kuzatuvi shart bo'lmagan fayllar
 __pycache__/
+.venv/
 *.pyc
 *.pyo
 .env

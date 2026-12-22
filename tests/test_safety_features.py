@@ -1,4 +1,6 @@
 import asyncio
+import os
+import sqlite3
 import tempfile
 import unittest
 from collections import OrderedDict
@@ -9,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import bot
 import content_generation
 import content_publisher
+import crm_db
 
 
 class ChannelGateTests(unittest.IsolatedAsyncioTestCase):
@@ -325,6 +328,140 @@ class ContentSafetyTests(unittest.TestCase):
             self.assertEqual(finish_call.call_args.args[:2], ("2026-11-27-08:00", "previewed"))
 
         asyncio.run(run_case())
+
+
+class CRMAndDailyLimitTests(unittest.TestCase):
+    def test_crm_creation_deduplicates_and_appends_activity(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = str(Path(temp_dir) / "crm.sqlite3")
+            with patch.dict(os.environ, {"CRM_DB_PATH": db_path}):
+                crm_db.init_crm_store()
+                first = crm_db.upsert_client(
+                    501,
+                    "Ali",
+                    "Valiyev",
+                    "ali_test",
+                    "Salom",
+                    "private",
+                )
+                repeat = crm_db.upsert_client(
+                    501,
+                    "Ali",
+                    "Valiyev",
+                    "ali_test",
+                    "Ikkinchi savol",
+                    "group",
+                )
+
+                connection = sqlite3.connect(db_path)
+                connection.row_factory = sqlite3.Row
+                clients = connection.execute(
+                    "SELECT * FROM crm_clients WHERE telegram_user_id = 501"
+                ).fetchall()
+                activity = connection.execute(
+                    "SELECT message_text FROM crm_activity WHERE telegram_user_id = 501 "
+                    "ORDER BY id"
+                ).fetchall()
+                connection.close()
+
+                self.assertTrue(first)
+                self.assertFalse(repeat)
+                self.assertEqual(len(clients), 1)
+                self.assertEqual(clients[0]["source"], "private")
+                self.assertEqual(clients[0]["last_source"], "group")
+                self.assertEqual(
+                    [row["message_text"] for row in activity],
+                    ["Salom", "Ikkinchi savol"],
+                )
+
+    def test_daily_limit_first_blocked_then_expiry_allows_again(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = str(Path(temp_dir) / "crm.sqlite3")
+            with patch.dict(os.environ, {"CRM_DB_PATH": db_path}):
+                crm_db.init_crm_store()
+                first = crm_db.claim_group_message(-1001, 601)
+                repeat = crm_db.claim_group_message(-1001, 601)
+
+                connection = sqlite3.connect(db_path)
+                connection.execute(
+                    "UPDATE crm_group_restrictions "
+                    "SET restricted_until = '2000-01-01T00:00:00+00:00' "
+                    "WHERE chat_id = -1001 AND user_id = 601"
+                )
+                connection.commit()
+                connection.close()
+
+                after_day = crm_db.claim_group_message(-1001, 601)
+                self.assertTrue(first["allowed"])
+                self.assertTrue(first["first"])
+                self.assertTrue(repeat["blocked"])
+                self.assertTrue(after_day["allowed"])
+                self.assertFalse(after_day["first"])
+
+    def test_crm_admin_authorization_is_separate_from_content_admin(self):
+        self.assertEqual(
+            bot.parse_crm_admin_ids("123, 456,abc,,789"),
+            {123, 456, 789},
+        )
+        self.assertEqual(
+            bot.parse_crm_admin_ids(""),
+            set(),
+        )
+
+    def test_document_text_is_not_saved_as_document_content(self):
+        message = SimpleNamespace(
+            document=SimpleNamespace(file_id="file-secret"),
+            text=None,
+            caption=None,
+            photo=None,
+            video=None,
+            voice=None,
+            audio=None,
+        )
+        self.assertEqual(
+            crm_db.safe_message_text(message),
+            "Хужжат юборилди",
+        )
+
+
+class DailyLimitAsyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_first_message_replies_and_restricts_without_repeated_warning(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = str(Path(temp_dir) / "crm.sqlite3")
+            fake_bot = SimpleNamespace(
+                restrict_chat_member=AsyncMock(),
+            )
+            message = SimpleNamespace(
+                bot=fake_bot,
+                chat=SimpleNamespace(id=-100500, type="supergroup"),
+                from_user=SimpleNamespace(
+                    id=700,
+                    is_bot=False,
+                    first_name="Ali",
+                    last_name=None,
+                    username="ali",
+                ),
+                text="Birinchi savol",
+                caption=None,
+                photo=None,
+                document=None,
+                video=None,
+                voice=None,
+                audio=None,
+                reply=AsyncMock(),
+                delete=AsyncMock(),
+            )
+            with patch.dict(os.environ, {"CRM_DB_PATH": db_path}):
+                crm_db.init_crm_store()
+                first_handled = await bot.enforce_one_message_per_day(message)
+                repeat_handled = await bot.enforce_one_message_per_day(message)
+
+            self.assertFalse(first_handled)
+            self.assertTrue(repeat_handled)
+            fake_bot.restrict_chat_member.assert_awaited_once()
+            message.reply.assert_awaited_once()
+            message.delete.assert_awaited_once()
+            self.assertIn("@Bobur_fayzullayev1", message.reply.await_args.args[0])
 
 
 if __name__ == "__main__":

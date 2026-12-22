@@ -8,7 +8,7 @@ Vazifalar:
   2. Guruhda moderatsiya:
      - Oddiy a'zolar tashlaydigan begona linklar (http/https, t.me/, @username,
        yashirin text_link va inline URL/web_app tugmalar) ni o'chiradi
-       (o'z kanalingiz @deport_zapreet_ochish va admin @fayzullayev_ch bundan mustasno).
+       (o'z kanalingiz @deport_zapreet_ochish va admin @Bobur_fayzullayev1 bundan mustasno).
      - Boshqa kanal/guruhdan forward qilingan xabarlarni va begona kanal nomidan
        yuborilgan postlarni o'chiradi.
      - Aniq qimor/scam va so'kinish/haqorat so'zlarini o'chiradi (oddiy mijoz
@@ -47,6 +47,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
 )
+import crm_db
 from content_publisher import (
     BOT_ADMIN_ID as CONTENT_ADMIN_ID,
     CHANNEL_GATE_ENABLED,
@@ -90,8 +91,26 @@ PORT = get_port()
 # ── O'z kanalingiz va admin kontaktlari (oq ro'yxat va aloqa) ────────────────
 ALLOWED_HANDLES = {
     "deport_zapreet_ochish",
-    "fayzullayev_ch",
+    "bobur_fayzullayev1",
 }
+
+
+def parse_crm_admin_ids(raw: str) -> set[int]:
+    admin_ids: set[int] = set()
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            admin_id = int(item)
+            if admin_id > 0:
+                admin_ids.add(admin_id)
+        except ValueError:
+            log.warning("CRM_ADMIN_IDS ichida noto'g'ri Telegram ID: %r", item)
+    return admin_ids
+
+
+CRM_ADMIN_IDS = parse_crm_admin_ids(os.getenv("CRM_ADMIN_IDS", ""))
 
 START_TEXT = (
     "🇷🇺 <b>РОССИЯГА КИРИШ ВА МИГРАЦИЯ БЎЙИЧА ЙЎЛ-ЙЎРИҚ</b>\n\n"
@@ -101,7 +120,7 @@ START_TEXT = (
     "🔹 Жарима ва сабаби номаълум ҳолатлар\n\n"
     "Бу бот мурожаатингизни керакли йўналишга йўналтиради. Шахсий ҳолат бўйича админга ёзинг.\n\n"
     "⚠️ Паспорт расми, карта маълумоти ва шахсий ҳужжатларни гуруҳга ёки ботга юборманг.\n\n"
-    "👤 <b>Админ:</b> @fayzullayev_ch\n"
+    "👤 <b>Админ:</b> @Bobur_fayzullayev1\n"
     "📞 <b>Россия рақами</b> (Telegram, WhatsApp, IMO): <code>+79055383900</code>\n"
     "📞 <b>Ўзбекистон рақами:</b> <code>+998902255539</code>\n"
     "📢 <b>Расмий канал:</b> @deport_zapreet_ochish"
@@ -131,7 +150,7 @@ START_MENU_KEYBOARD = InlineKeyboardMarkup(
         [
             InlineKeyboardButton(
                 text="💬 Админга ёзиш",
-                url="https://t.me/fayzullayev_ch",
+                url="https://t.me/Bobur_fayzullayev1",
             ),
             InlineKeyboardButton(
                 text="📢 Расмий канал",
@@ -146,7 +165,7 @@ CONTACT_KEYBOARD = InlineKeyboardMarkup(
         [
             InlineKeyboardButton(
                 text="💬 Админга ёзиш",
-                url="https://t.me/fayzullayev_ch",
+                url="https://t.me/Bobur_fayzullayev1",
             ),
             InlineKeyboardButton(
                 text="📢 Расмий канал",
@@ -230,7 +249,7 @@ _CHANNEL_GATE_PERMISSIONS = (
 )
 
 _STRIKES: dict[tuple[int, int], list[float]] = defaultdict(list)
-_STATE = {"polling_active": False, "content_store_ready": False}
+_STATE = {"polling_active": False, "content_store_ready": False, "crm_store_ready": False}
 
 
 # ── Yordamchi funksiyalar ─────────────────────────────────────────────────────
@@ -724,13 +743,111 @@ async def enforce_channel_subscription_on_message(message: Message) -> bool:
         return True
 
 
+async def enforce_one_message_per_day(message: Message) -> bool:
+    """Allow one ordinary group message per 24 hours and silently restrict rest."""
+    user = message.from_user
+    if (
+        message.chat.type not in ("group", "supergroup")
+        or user is None
+        or user.is_bot
+    ):
+        return False
+
+    try:
+        claim = crm_db.claim_group_message(message.chat.id, user.id)
+    except Exception:
+        log.exception(
+            "24 соатлик гуруҳ чегараси сақланмади (chat=%s, user=%s)",
+            message.chat.id,
+            user.id,
+        )
+        return False
+
+    if claim["blocked"]:
+        try:
+            await message.delete()
+        except Exception as exc:
+            log.warning(
+                "24 соатлик чегарадаги хабар ўчирилмади (chat=%s, user=%s): %s",
+                message.chat.id,
+                user.id,
+                exc,
+            )
+        return True
+
+    try:
+        await message.bot.restrict_chat_member(
+            chat_id=message.chat.id,
+            user_id=user.id,
+            permissions=ChatPermissions(can_send_messages=False),
+            until_date=timedelta(hours=24),
+        )
+    except Exception as exc:
+        log.warning(
+            "24 соатлик чегарани қўйиб бўлмади (chat=%s, user=%s): %s",
+            message.chat.id,
+            user.id,
+            exc,
+        )
+
+    if claim["first"]:
+        try:
+            await message.reply(
+                "Ҳурматли фойдаланувчи, мурожаатингиз қабул қилинди. "
+                "Шахсий ёрдам учун админ билан Telegramда боғланинг: @Bobur_fayzullayev1\n"
+                "Расмий канал: @deport_zapreet_ochish",
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            log.warning(
+                "Биринчи мурожаат жавоби юборилмади (chat=%s, user=%s): %s",
+                message.chat.id,
+                user.id,
+                exc,
+            )
+    return False
+
+
 # ── Handlerlar ────────────────────────────────────────────────────────────────
+
+
+def record_crm_contact(message: Message, source: str) -> bool:
+    user = message.from_user
+    if user is None or user.is_bot:
+        return False
+    try:
+        return crm_db.upsert_client(
+            telegram_user_id=user.id,
+            first_name=user.first_name,
+            last_name=user.last_name,
+            username=user.username,
+            first_message=crm_db.safe_message_text(message),
+            source=source,
+        )
+    except Exception:
+        log.exception("CRM клиенти сақланмади (user=%s, source=%s)", user.id, source)
+        return False
+
+
+def format_crm_client(row) -> str:
+    name_parts = [row["first_name"] or "", row["last_name"] or ""]
+    name = " ".join(part for part in name_parts if part).strip() or "Номаълум"
+    username = f"@{row['username']}" if row["username"] else "—"
+    assigned = row["assigned_admin"] or "—"
+    return (
+        f"#{row['telegram_user_id']} · {name}\n"
+        f"Username: {username}\n"
+        f"Ҳолат: {row['status']} | Манба: {row['last_source'] or row['source']}\n"
+        f"Тайинланган админ: {assigned}\n"
+        f"Биринчи хабар: {row['first_message'] or '—'}"
+    )
 
 def setup_handlers(dp: Dispatcher) -> None:
 
     # 0) Shaxsiy chatda /start bosilganda
     @dp.message(CommandStart(), F.chat.type == "private")
     async def on_private_start(message: Message) -> None:
+        record_crm_contact(message, "private")
         await message.answer(
             START_TEXT,
             parse_mode=ParseMode.HTML,
@@ -741,6 +858,7 @@ def setup_handlers(dp: Dispatcher) -> None:
     @dp.message(Command("myid"), F.chat.type == "private")
     async def on_private_my_id(message: Message) -> None:
         if message.from_user:
+            record_crm_contact(message, "private")
             await message.answer(
                 f"Telegram ID рақамингиз: {message.from_user.id}\n"
                 "Бу рақамни hosting’да BOT_ADMIN_ID сифатида қўйиш учун ишлатинг."
@@ -750,6 +868,7 @@ def setup_handlers(dp: Dispatcher) -> None:
     async def on_private_content_draft(message: Message) -> None:
         if not message.from_user:
             return
+        record_crm_contact(message, "private")
         if CONTENT_ADMIN_ID is None:
             await message.answer(
                 "Контент навбати ҳали созланмаган. Аввал /myid орқали Telegram ID’ни олиб, "
@@ -807,6 +926,121 @@ def setup_handlers(dp: Dispatcher) -> None:
         else:
             await message.answer(preview, reply_markup=keyboard, disable_web_page_preview=True)
 
+    @dp.message(Command("crm"), F.chat.type == "private")
+    async def on_crm_command(message: Message) -> None:
+        if message.from_user is None:
+            return
+        if message.from_user.id not in CRM_ADMIN_IDS:
+            await message.answer(
+                "🚫 Бу CRM интерфейсига кириш ҳуқуқингиз йўқ."
+            )
+            return
+
+        raw = (message.text or "").strip()
+        parts = raw.split(maxsplit=2)
+        subcommand = parts[1].lower() if len(parts) > 1 else ""
+
+        if subcommand in ("", "help"):
+            if subcommand == "help":
+                await message.answer(
+                    "📋 <b>CRM буйруқлари</b>\n\n"
+                    "/crm — умумий кўрик\n"
+                    "/crm today — бугунги клиентлар\n"
+                    "/crm new — янги клиентлар\n"
+                    "/crm stats — статистика\n"
+                    "/crm search сўз — клиент қидириш\n"
+                    "/crm status TelegramID status — ҳолатни ўзгартириш\n"
+                    "Statusлар: new, reviewed, assigned, resolved",
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                stats = crm_db.crm_stats()
+                await message.answer(
+                    "📊 <b>CRM умумий кўрик</b>\n"
+                    f"Жами: {stats['total']}\n"
+                    f"Бугунги: {stats['today']}\n"
+                    f"Янги: {stats['new']} | Кўриб чиқилган: {stats['reviewed']}\n"
+                    f"Тайинланган: {stats['assigned']} | Ечилган: {stats['resolved']}",
+                    parse_mode=ParseMode.HTML,
+                )
+            return
+
+        try:
+            if subcommand == "today":
+                rows = crm_db.list_clients(today_only=True)
+                title = "📅 Бугунги клиентлар"
+            elif subcommand == "new":
+                rows = crm_db.list_clients(status="new")
+                title = "🆕 Янги клиентлар"
+            elif subcommand == "stats":
+                stats = crm_db.crm_stats()
+                await message.answer(
+                    "📈 <b>CRM статистикаси</b>\n"
+                    f"Жами клиентлар: {stats['total']}\n"
+                    f"Бугунги: {stats['today']}\n"
+                    f"new: {stats['new']} · reviewed: {stats['reviewed']} · "
+                    f"assigned: {stats['assigned']} · resolved: {stats['resolved']}",
+                    parse_mode=ParseMode.HTML,
+                )
+                return
+            elif subcommand == "search":
+                query = parts[2].strip() if len(parts) > 2 else ""
+                if not query:
+                    await message.answer("Қидириш учун сўз ёки Telegram ID киритинг.")
+                    return
+                rows = crm_db.list_clients(search=query)
+                title = f"🔎 Қидирув: {query}"
+            elif subcommand == "status":
+                status_parts = parts[2].split() if len(parts) > 2 else []
+                if len(status_parts) < 2:
+                    await message.answer(
+                        "Формат: /crm status TelegramID status\n"
+                        "Status: new, reviewed, assigned, resolved"
+                    )
+                    return
+                try:
+                    user_id = int(status_parts[0])
+                except ValueError:
+                    await message.answer("Telegram ID фақат рақамдан иборат бўлиши керак.")
+                    return
+                status_value = status_parts[1].lower()
+                assigned_admin = str(message.from_user.id) if status_value == "assigned" else None
+                updated = crm_db.set_client_status(
+                    user_id,
+                    status_value,
+                    assigned_admin,
+                )
+                await message.answer(
+                    f"✅ Клиент #{user_id} ҳолати {status_value} қилиб ўзгартирилди."
+                    if updated
+                    else f"⚠️ Клиент #{user_id} топилмади."
+                )
+                return
+            else:
+                await message.answer(
+                    "Номаълум CRM буйруғи. Йўриқнома учун /crm help."
+                )
+                return
+
+            if not rows:
+                await message.answer(f"{title}\nКлиентлар топилмади.")
+                return
+            await message.answer(
+                f"<b>{title}</b>\n\n"
+                + "\n\n".join(format_crm_client(row) for row in rows),
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            log.exception("CRM буйруғини бажариб бўлмади")
+            await message.answer("CRM маълумотини ҳозирча олиб бўлмади.")
+
+    @dp.message(F.chat.type == "private")
+    async def on_private_contact(message: Message) -> None:
+        if (message.text or "").strip().startswith("/"):
+            return
+        record_crm_contact(message, "private")
+
     # Йўналиш тугмалари шахсий ҳужжат ёки иш тафсилотларини сўрамайди.
     @dp.callback_query(F.data.startswith("topic:"))
     async def on_topic_selected(callback: CallbackQuery) -> None:
@@ -820,6 +1054,8 @@ def setup_handlers(dp: Dispatcher) -> None:
             or callback.message.chat.type != "private"
         ):
             return
+        if callback.message:
+            record_crm_contact(callback.message, "private")
 
         await callback.message.answer(
             f"🔹 Танланган мавзу: <b>{topic}</b>.\n\n"
@@ -1053,12 +1289,18 @@ def setup_handlers(dp: Dispatcher) -> None:
     # 3) Guruhdagi barcha xabarlar
     @dp.message(F.chat.type.in_({"group", "supergroup"}))
     async def on_group_message(message: Message) -> None:
+        record_crm_contact(message, "group")
+
         # True -> admin/o'z kanali; None -> API xato (fail-safe: o'chirmaymiz)
         if await is_privileged_sender(message) is not False:
             return
 
         # Membership is checked for older users too; cached for 60 seconds.
         if await enforce_channel_subscription_on_message(message):
+            return
+
+        # Oddiy a'zoga bir marta 24 soatgacha bitta guruh xabari ruxsat etiladi.
+        if await enforce_one_message_per_day(message):
             return
 
         # Begona kanal nomidan post
@@ -1127,6 +1369,14 @@ async def main() -> None:
     setup_handlers(dp)
 
     runner = await start_web_server()
+    try:
+        crm_db.init_crm_store()
+        _STATE["crm_store_ready"] = True
+        log.info("CRM SQLite сақлагичи ишга тушди")
+    except Exception:
+        _STATE["crm_store_ready"] = False
+        log.exception("CRM SQLite сақлагичини очиб бўлмади")
+
     publisher_task = None
     store_error = content_store_config_error()
     if store_error is None:
