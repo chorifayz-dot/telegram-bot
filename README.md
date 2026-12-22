@@ -17,6 +17,9 @@ Guruh moderatsiyasi va foydalanuvchilarni rasmiy aloqa kanaliga yo'naltirish uch
 - ✅ Kanal obunasi natijasi 60 soniya keshlanadi, parallel tekshiruvlar birlashtiriladi; Telegram API xato bersa, mijoz xabari o'chirilmaydi
 - ✅ Obunani tekshirish tugmasi bosilganda kanal holati yangidan tekshiriladi va ogohlantirishlar hisoblagichi nolga tushadi
 - ✅ Uch marta aniqlangan qoidabuzarlikdan keyin foydalanuvchini 24 soatga cheklash funksiyasi mavjud; bu uchun botga **Restrict members** huquqi kerak
+- ✅ Oddiy guruh a'zosi har 24 soatda bitta xabar yuborishi mumkin; birinchi muvaffaqiyatli guruh xabaridan keyin bot foydalanuvchini sukutda 24 soatga cheklaydi va birinchi javobda faqat adminga private yozishga yo'naltiradi
+- ✅ CRM SQLite bazasi har bir birinchi kontaktni yagona Telegram ID bo'yicha saqlaydi, takroriy xabarlarni alohida mijoqqa nusxalamaydi va kontakt faoliyatini qo'shib boradi
+- ✅ CRM buyruqlariga faqat `CRM_ADMIN_IDS` ichidagi Telegram ID'lar kira oladi
 - ℹ️ AI kontent yaratish hozircha ulanmagan; Gemini kaliti talab qilinmaydi va bot AI API'ga so'rov yubormaydi
 
 ## Fayllar
@@ -64,6 +67,30 @@ Tasdiqlanmagan qoralama hech qayerga yuborilmaydi. Kanalga to'g'ridan-to'g'ri o'
 Render Free xizmatining fayl tizimi restart, qayta deploy yoki uyqudan so'ng saqlanmaydi; shu sabab u yerda lokal SQLite navbati doimiy emas. Persistent storage ulanmagan bo'lsa `CONTENT_STORAGE_PERSISTENT=true` qo'ymang — tasdiqlangan postlar jadvali ishga tushmaydi. [Render Free fayl tizimi cheklovlari](https://render.com/docs/free). Railway'da volume ulash mumkin: [Railway Volumes](https://docs.railway.com/volumes).
 
 Bir xil `BOT_TOKEN` bilan faqat bitta polling xizmati ishlasin. Gemini API hozir o'chirilgan va bot Gemini kalitini talab qilmaydi.
+
+## Muhit o'zgaruvchilari
+
+- `BOT_TOKEN` — majburiy, `@BotFather`dan olingan bot tokeni
+- `BOT_ADMIN_ID` — kontent nashriyoti uchun mavjud admin Telegram ID; faqat eski `/draft` va post tasdiqlash funksiyasi uchun ishlatiladi
+- `CRM_ADMIN_IDS=123456789,987654321` — CRM buyrug'iga ruxsati bor Telegram ID'lar; vergul bilan ajratiladi
+- `CRM_DB_PATH=/data/crm.sqlite3` — ixtiyoriy, CRM bazasi uchun alohida SQLite fayli; ko'rsatilmasa bot katalogida `crm.sqlite3` ishlatiladi
+- `CONTENT_DB_PATH=/data/content_queue.sqlite3` — mavjud kontent navbati uchun persistent SQLite fayli
+- `CONTENT_STORAGE_PERSISTENT=true` — kontent bazasi persistent storagega ulagan bo'lsa
+- `REQUIRE_CHANNEL_SUBSCRIPTION=true` — kanalga obuna tekshiruvini yoqadi
+- `POST_TIMEZONE=Asia/Tashkent` — post jadvali uchun vaqt mintaqasi
+- `POST_TIMES=13:00,19:00` — post jadvalining mahalliy vaqtlari
+
+CRM adminlari bot bilan shaxsiy chatda quyidagi buyruqlarni ishlatadi:
+
+- `/crm` — umumiy ko'rik
+- `/crm today` — bugungi birinchi kontaktlar
+- `/crm new` — yangi mijozlar
+- `/crm stats` — CRM statistikasi
+- `/crm search kalit_soz` — ism, username yoki Telegram ID bo'yicha qidiruv
+- `/crm status TelegramID status` — `new`, `reviewed`, `assigned`, `resolved` holatiga o'zgartirish
+- `/crm help` — buyruqlar bo'yicha yo'riqnoma
+
+CRM bazasi yuklangan hujjat fayllari yoki hujjat mazmunini saqlamaydi; faqat "Xujjat yuborildi" kabi xavfsiz kontakt tavsifi yoziladi.
 
 ## Lokal sinab ko'rish (VS Code terminal)
 
